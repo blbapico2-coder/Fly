@@ -1,0 +1,157 @@
+-- Fly LocalScript (vložit do StarterPlayerScripts)
+-- Toggle: F
+-- Pohyb: WASD / šipky, zvýšit rychlost: Shift (držením)
+-- Poznámka: vyžaduje Roblox client-side (LocalScript)
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+local character = player.Character or player.CharacterAdded:Wait()
+local hrp = character:WaitForChild("HumanoidRootPart")
+local humanoid = character:WaitForChild("Humanoid")
+
+-- konfigurace
+local TOGGLE_KEY = Enum.KeyCode.F
+local SPEED_WALK = 50        -- základní rychlost letu
+local SPEED_RUN = 120        -- při držení Shift
+local ACCEL = 0.2            -- interpolace rychlosti
+local ANGULAR_DAMP = 8       -- točení těla (vyšší = rychlejší stabilizace)
+
+-- stavy
+local flying = false
+local velocityVec = Vector3.new(0,0,0)
+local targetVelocity = Vector3.new(0,0,0)
+
+-- objekty pro fyziku letu
+local bv -- BodyVelocity
+local bg -- BodyGyro
+
+local function createFlightControllers()
+    if not hrp then return end
+    -- BodyVelocity pro pohyb
+    bv = Instance.new("BodyVelocity")
+    bv.Name = "Fly_BodyVelocity"
+    bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+    bv.Velocity = Vector3.new(0,0,0)
+    bv.P = 1e4
+    bv.Parent = hrp
+
+    -- BodyGyro pro stabilizaci orientace
+    bg = Instance.new("BodyGyro")
+    bg.Name = "Fly_BodyGyro"
+    bg.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+    bg.P = 1e4
+    bg.D = ANGULAR_DAMP
+    bg.Parent = hrp
+end
+
+local function destroyFlightControllers()
+    if bv then bv:Destroy(); bv = nil end
+    if bg then bg:Destroy(); bg = nil end
+end
+
+-- vstup od uživatele
+local moveVector = Vector3.new(0,0,0)
+local speedMultiplier = 1
+
+local function updateTargetVelocity()
+    -- Kamera-směrový let: pohyb se transformuje podle kamery
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    local look = cam.CFrame
+    local forward = look.LookVector
+    local right = look.RightVector
+
+    -- vertikální složka (Q/E nebo Space/Ctrl) - můžeme nechat Space/Ctrl jako alternativa
+    -- zde použijeme W/A/S/D a Shift pro rychleji; vertikální pohyb se nastaví z moveVector.Y
+    local dir = (forward * moveVector.Z) + (right * moveVector.X) + Vector3.new(0, moveVector.Y, 0)
+    if dir.Magnitude > 0 then
+        dir = dir.Unit
+    end
+
+    local baseSpeed = (UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)) and SPEED_RUN or SPEED_WALK
+    targetVelocity = dir * baseSpeed * speedMultiplier
+end
+
+-- zpracování kláves (WASD + Space + Ctrl)
+local function onInputBegan(input, processed)
+    if processed then return end
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        local k = input.KeyCode
+        if k == TOGGLE_KEY then
+            flying = not flying
+            if flying then
+                humanoid.PlatformStand = true
+                createFlightControllers()
+            else
+                humanoid.PlatformStand = false
+                destroyFlightControllers()
+            end
+        elseif k == Enum.KeyCode.W then moveVector = Vector3.new(moveVector.X, moveVector.Y, -1)
+        elseif k == Enum.KeyCode.S then moveVector = Vector3.new(moveVector.X, moveVector.Y, 1)
+        elseif k == Enum.KeyCode.A then moveVector = Vector3.new(-1, moveVector.Y, moveVector.Z)
+        elseif k == Enum.KeyCode.D then moveVector = Vector3.new(1, moveVector.Y, moveVector.Z)
+        elseif k == Enum.KeyCode.Space then moveVector = Vector3.new(moveVector.X, 1, moveVector.Z) -- nahoru
+        elseif k == Enum.KeyCode.LeftControl or k == Enum.KeyCode.RightControl then
+            moveVector = Vector3.new(moveVector.X, -1, moveVector.Z) -- dolů
+        end
+        updateTargetVelocity()
+    end
+end
+
+local function onInputEnded(input, processed)
+    if processed then return end
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        local k = input.KeyCode
+        if k == Enum.KeyCode.W and moveVector.Z == -1 then moveVector = Vector3.new(moveVector.X, moveVector.Y, 0) end
+        if k == Enum.KeyCode.S and moveVector.Z == 1 then moveVector = Vector3.new(moveVector.X, moveVector.Y, 0) end
+        if k == Enum.KeyCode.A and moveVector.X == -1 then moveVector = Vector3.new(0, moveVector.Y, moveVector.Z) end
+        if k == Enum.KeyCode.D and moveVector.X == 1 then moveVector = Vector3.new(0, moveVector.Y, moveVector.Z) end
+        if k == Enum.KeyCode.Space and moveVector.Y == 1 then moveVector = Vector3.new(moveVector.X, 0, moveVector.Z) end
+        if (k == Enum.KeyCode.LeftControl or k == Enum.KeyCode.RightControl) and moveVector.Y == -1 then moveVector = Vector3.new(moveVector.X, 0, moveVector.Z) end
+        updateTargetVelocity()
+    end
+end
+
+-- hlavní update (plynulost)
+local function onRenderStep(dt)
+    if not flying or not hrp then return end
+
+    -- plynulé přibližování rychlosti
+    velocityVec = velocityVec:Lerp(targetVelocity, math.clamp(ACCEL * 60 * dt, 0, 1))
+
+    if bv then
+        bv.Velocity = velocityVec
+    end
+
+    if bg then
+        -- snažíme se udržet hrp orientované k pohybu kamery (jemné stabilizace)
+        local cam = workspace.CurrentCamera
+        if cam then
+            local look = cam.CFrame - cam.CFrame.p
+            bg.CFrame = look
+        end
+    end
+end
+
+-- cleanup při respawnu postavy
+local function onCharacterAdded(char)
+    character = char
+    hrp = character:WaitForChild("HumanoidRootPart")
+    humanoid = character:WaitForChild("Humanoid")
+    -- pokud hráč byl v módu letu, vypneme jej (bezpečně)
+    flying = false
+    destroyFlightControllers()
+end
+
+-- připojení eventů
+UserInputService.InputBegan:Connect(onInputBegan)
+UserInputService.InputEnded:Connect(onInputEnded)
+RunService.RenderStepped:Connect(onRenderStep)
+player.CharacterAdded:Connect(onCharacterAdded)
+
+-- krátká instrukce v konzoli
+print("[FlyScript] Hotovo — stiskni 'F' pro zapnutí/vypnutí letu. WASD + Space/Ctrl pro pohyb, Shift pro rychleji.")
